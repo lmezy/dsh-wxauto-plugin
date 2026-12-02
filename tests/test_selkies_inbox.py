@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "dsh-wxauto" / "scripts"))
 from wx_selkies_bridge import (BridgeError, TypertDshClient, advance_inbox,
-                               check_health, receive_one, save_outbox_state)
+                               check_health, media_row, MEDIA_NOTICES, new_rows,
+                               receive_one, save_outbox_state)
 
 
 class DshWithLostAcknowledgment(TypertDshClient):
@@ -66,6 +67,42 @@ class InboxRecoveryTests(unittest.TestCase):
             replies = list(outbox.glob("reply-*.json"))
             self.assertEqual(len(replies), 1)
             self.assertEqual(json.loads(replies[0].read_text()), {"text": "回复"})
+
+    def test_media_overlap_preserves_following_text_when_avatar_is_clipped(self):
+        notice = MEDIA_NOTICES["动画表情"]
+        self.assertEqual(
+            new_rows([("outgoing", "old"), ("incoming", notice)],
+                     [("other", notice), ("incoming", "new text")]),
+            [("incoming", "new text")],
+        )
+        self.assertEqual(
+            new_rows([("other", "动画表情")],
+                     [("incoming", notice), ("incoming", "new text")]),
+            [("incoming", "new text")],
+        )
+        with self.assertRaises(BridgeError):
+            new_rows([("incoming", notice)], [("outgoing", notice)])
+
+    def test_sticker_direction_uses_avatar_and_keeps_ordinary_text(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is required for bubble-colour mode")
+        background = (30, 30, 31)
+        left, right, row_top, top, bottom = 5, 345, 15, 0, 167
+        notice = MEDIA_NOTICES["动画表情"]
+        image = Image.new("RGB", (350, 167), background)
+        self.assertEqual(media_row(image, "动画表情", 152, left, right, row_top, top, bottom),
+                         ("other", notice))
+        for x in range(left + 25, left + 45):
+            for y in range(row_top + 12, row_top + 28):
+                image.putpixel((x, y), (x, y, 120))
+        self.assertEqual(media_row(image, "动画表情", 152, left, right, row_top, top, bottom),
+                         ("incoming", notice))
+        self.assertEqual(media_row(image.transpose(Image.Transpose.FLIP_LEFT_RIGHT),
+                                   "[动画表情]", 152, left, right, row_top, top, bottom),
+                         ("outgoing", notice))
+        self.assertIsNone(media_row(image, "动画表情", 57, left, right, row_top, top, bottom))
 
     def test_health_distinguishes_ready_degraded_and_stale(self):
         with tempfile.TemporaryDirectory() as directory:

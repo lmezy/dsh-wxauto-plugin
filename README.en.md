@@ -91,8 +91,10 @@ MIT — see [LICENSE](./LICENSE).
 
 ## Linux / Docker (Selkies)
 
-This MIT-licensed fork adds a Linux backend for one open text-only private chat
-and one existing DSH session. The Windows backend still defaults to wxauto4.
+This MIT-licensed fork adds a Linux backend for one open private chat
+and one existing DSH session. Outgoing replies are text. Bubble-colour mode
+can forward type notices for recognizable incoming stickers and images;
+the notice contains no image data. The Windows backend defaults to wxauto4.
 See the [configuration and setup guide](README.md#docker-上的-linux-微信).
 
 Install Python 3.10+ and the optional screenshot dependency:

@@ -58,7 +58,7 @@ def new_rows(previous, current):
     if not previous or current == previous:
         return [] if previous else current
     for size in range(min(len(previous), len(current)), 0, -1):
-        if previous[-size:] == current[:size]:
+        if all(same_visible_row(old, new) for old, new in zip(previous[-size:], current[:size])):
             return current[size:]
     raise BridgeError("Visible message history lost its overlap")
 
@@ -82,6 +82,45 @@ def type_chunk(text, limit):
         if len(symbols) > limit:
             return text[:index]
     return text[:24]
+
+
+MEDIA_NOTICES = {
+    "动画表情": "[收到一个微信动画表情，画面内容未提供]",
+    "表情": "[收到一个微信表情，画面内容未提供]",
+    "自定义表情": "[收到一个微信自定义表情，画面内容未提供]",
+    "图片": "[收到一张微信图片，画面内容未提供]",
+}
+
+
+def same_visible_row(old, new):
+    if old == new:
+        return True
+    # A media row can lose its visible avatar when partly scrolled out.
+    # Keep the overlap if its label is unchanged and only one side is unknown.
+    if not (isinstance(old, tuple) and isinstance(new, tuple)
+            and "other" in (old[0], new[0])):
+        return False
+    old_text = MEDIA_NOTICES.get(old[1].strip("[]"), old[1]) if old[0] == "other" else old[1]
+    return old_text == new[1] and new[1] in MEDIA_NOTICES.values()
+
+
+def media_row(image, text, height, left, right, row_top, top, bottom):
+    notice = MEDIA_NOTICES.get(text.strip("[]"))
+    if not notice or height < 75:
+        return None
+
+    # Media tiles have no bubble, but the side gutters still show the avatar.
+    y0, y1 = row_top + 12, row_top + 28
+    if not top <= y0 < y1 <= bottom or right - left < 140:
+        return "other", notice
+    x_left, x_right = left + 25, right - 47
+    left_colors = len(image.crop((x_left, y0, x_left + 20, y1)).getcolors(320))
+    right_colors = len(image.crop((x_right, y0, x_right + 20, y1)).getcolors(320))
+    if left_colors >= 12 and right_colors <= 2:
+        return "incoming", notice
+    if right_colors >= 12 and left_colors <= 2:
+        return "outgoing", notice
+    return "other", notice
 
 
 class WeChat:
@@ -156,9 +195,15 @@ class WeChat:
             if not matches(row, self.settings["row"]) or not row.get("states", {}).get("showing"):
                 continue
             box = row["bounds"]
-            y0 = max(top, box["y"] - window["y"])
-            y1 = min(bottom, box["y"] + box["h"] - window["y"])
+            row_top = box["y"] - window["y"]
+            y0 = max(top, row_top)
+            y1 = min(bottom, row_top + box["h"])
             if y1 <= y0:
+                continue
+            text = row["name"].strip()
+            media = media_row(image, text, box["h"], left, right, row_top, top, bottom)
+            if media is not None:
+                result.append(media)
                 continue
             regions = {"incoming": (left + 72, left + 118), "outgoing": (right - 118, right - 74)}
             directions = []
@@ -168,7 +213,6 @@ class WeChat:
                               if color == tuple(colors[direction])), 0)
                 if count >= 20:
                     directions.append(direction)
-            text = row["name"].strip()
             if not directions and re.fullmatch(r"(?:\S+\s+)?\d{1,2}:\d{2}", text):
                 continue
             # AT-SPI marks even partially clipped rows as showing. If their bubble

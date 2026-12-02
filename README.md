@@ -198,7 +198,7 @@ wxauto 官方声明代码仅用于 UIAutomation 技术交流学习，禁止用�
 
 ## Docker 上的 Linux 微信
 
-Linux 后端通过 WeChat Selkies 的 Pelorus API，将一个已打开的私聊与一个已有 DSH 会话双向接通。Linux 后端支持纯文字，Windows 后端默认选择 wxauto4。需要 Python 3.10+，用气泡颜色识别方向时需要 Pillow。建议使用独立微信账号和低权限 DSH 会话。
+Linux 后端通过 WeChat Selkies 的 Pelorus API，将一个已打开的私聊与一个已有 DSH 会话双向接通。Linux 后端发送文字，启用气泡颜色后端时，会把可辨认方向的表情包和图片作为类型提示交给 DSH。提示不含实际画面。Windows 后端默认选择 wxauto4。需要 Python 3.10+，用气泡颜色识别方向时需要 Pillow。建议使用独立微信账号和低权限 DSH 会话。
 
 1. 使用启用了 Pelorus 的 [WeChat Selkies](https://github.com/nickrunning/wechat-selkies) 镜像。在浏览器桌面里扫码登录小号，打开与主号的私聊，双方各发一条测试文字，把消息列表滚动到底，并保持窗口在前台。
 2. 在 DSH 容器中设置这些环境变量。HTTPS 证书需由系统信任，或通过 `DSH_WX_SELKIES_CA_FILE` 指向容器内的 CA PEM。账号密码使用 Selkies 网页桌面的 HTTP Basic 凭据。
