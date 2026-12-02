@@ -32,6 +32,13 @@ class DeliveryNeedsReview(BridgeError):
     pass
 
 
+class DshRpcError(DshError):
+    def __init__(self, message, code, details):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -90,6 +97,35 @@ MEDIA_NOTICES = {
     "自定义表情": "[收到一个微信自定义表情，画面内容未提供]",
     "图片": "[收到一张微信图片，画面内容未提供]",
 }
+
+
+class VisibleRows(list):
+    def __init__(self):
+        super().__init__()
+        # Keep image bytes out of both viewport identity and its checkpoint.
+        self.images = {}
+
+
+def capture_media_image(image, left, right, y0, y1):
+    from PIL import Image, ImageChops
+
+    # Leave both avatar gutters outside the image and stay within this row.
+    x0, x1 = left + 64, right - 64
+    if not (0 <= x0 < x1 <= image.width and 0 <= y0 < y1 <= image.height):
+        return None
+    crop = image.crop((x0, y0, x1, y1))
+    background = image.getpixel((right - 24, (y0 + y1) // 2))
+    mask = ImageChops.difference(crop, Image.new("RGB", crop.size, background))
+    mask = mask.convert("L").point(lambda value: 255 if value > 12 else 0)
+    bounds = mask.getbbox()
+    if not bounds or bounds[2] - bounds[0] < 12 or bounds[3] - bounds[1] < 12:
+        return None
+    crop = crop.crop(bounds)
+    crop.thumbnail((768, 768))
+    buffer = io.BytesIO()
+    crop.save(buffer, format="JPEG", quality=88, optimize=True)
+    return {"data": base64.b64encode(buffer.getvalue()).decode("ascii"),
+            "width": crop.width, "height": crop.height}
 
 
 def same_visible_row(old, new):
@@ -167,7 +203,7 @@ class WeChat:
             raise BridgeError("Keep the configured WeChat window in the foreground")
         return self.request(f'window/{int(hits[0]["id"])}/tree')
 
-    def bubble_rows(self, view, message_list):
+    def bubble_rows(self, view, message_list, capture_media=False):
         from PIL import Image
 
         result = self.request("tool", {"name": "screenshot", "arguments": {"window": view["id"]}})
@@ -189,7 +225,7 @@ class WeChat:
         bottom = top + bounds["h"]
         if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
             raise BridgeError("WeChat message list is outside the screenshot")
-        result = []
+        result = VisibleRows()
         colors = self.settings["bubbleColors"]
         for row in message_list["children"]:
             if not matches(row, self.settings["row"]) or not row.get("states", {}).get("showing"):
@@ -203,6 +239,10 @@ class WeChat:
             text = row["name"].strip()
             media = media_row(image, text, box["h"], left, right, row_top, top, bottom)
             if media is not None:
+                if capture_media and media[0] == "incoming":
+                    attachment = capture_media_image(image, left, right, y0, y1)
+                    if attachment:
+                        result.images[len(result)] = attachment
                 result.append(media)
                 continue
             regions = {"incoming": (left + 72, left + 118), "outgoing": (right - 118, right - 74)}
@@ -225,16 +265,16 @@ class WeChat:
             result.append((directions[0], text))
         return result
 
-    def snapshot(self):
+    def snapshot(self, capture_media=False):
         for attempt in range(3):
             try:
-                return self.read_snapshot()
+                return self.read_snapshot(capture_media)
             except SnapshotChanged:
                 if attempt == 2:
                     raise
                 time.sleep(0.25)
 
-    def read_snapshot(self):
+    def read_snapshot(self, capture_media=False):
         view = self.tree()
         root = view["tree"]
         title = unique(root, self.settings["title"], "chat title")
@@ -247,7 +287,7 @@ class WeChat:
             raise BridgeError("The configured editor must expose its editable text")
         editor = {**editor, "text": editor.get("text") or ""}
         if self.settings.get("bubbleColors"):
-            return view["rect"], editor, send, self.bubble_rows(view, message_list)
+            return view["rect"], editor, send, self.bubble_rows(view, message_list, capture_media)
         rows = []
         for row in message_list["children"]:
             if not matches(row, self.settings["row"]) or not row.get("states", {}).get("showing"):
@@ -464,7 +504,9 @@ class TypertDshClient(DshClient):
             raise DshError(f"DSH {endpoint} returned an incomplete or invalid response") from error
         if not result["ok"]:
             error = result["error"]
-            raise DshError(f"DSH {endpoint} failed: {error.get('code')}: {error.get('message')}")
+            code = error.get("code")
+            raise DshRpcError(f"DSH {endpoint} failed: {code}: {error.get('message')}",
+                              code, error.get("details") or {})
         return result.get("value")
 
     def history(self, session_id, max_messages=40):
@@ -478,12 +520,16 @@ class TypertDshClient(DshClient):
         })
         return {"events": [item for item in page["records"] if item.get("type") == "event"]}
 
-    def prompt(self, session_id, text, mode="queue", request_id=None):
+    def prompt(self, session_id, text, mode="queue", request_id=None, image=None):
+        content = [{"type": "text", "text": text}]
+        if image is not None:
+            content.append({"type": "image", "mediaType": "image/jpeg",
+                            "data": image["data"], "name": "wechat-message.jpg"})
         return self.rpc("session/prompt", {
             "requestId": request_id or str(uuid.uuid4()),
             "sessionId": session_id,
             "mode": mode,
-            "content": [{"type": "text", "text": text}],
+            "content": content,
         })
 
 
@@ -569,7 +615,11 @@ def push_next(wx, directory):
 
 
 def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
-    prompt = f'<wechat_private_message id="{entry["id"]}">\n{entry["text"]}\n</wechat_private_message>'
+    text = entry["text"]
+    image = entry.get("image") if isinstance(client, TypertDshClient) else None
+    if image is not None or entry.get("imageAccepted"):
+        text = text.replace("，画面内容未提供]", "，附件是该消息在微信里的可见画面]")
+    prompt = f'<wechat_private_message id="{entry["id"]}">\n{text}\n</wechat_private_message>'
     if not entry.get("started"):
         session_info = client.get_session(session)
         if not session_info or session_info.get("running"):
@@ -586,8 +636,22 @@ def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
         return
     if entry.get("requestId") and not entry.get("submitted") and time.time() - entry["started"] < timeout:
         # Typert deduplicates requestId against the session log and the pending inbox.
-        client.prompt(session, prompt, request_id=entry["requestId"])
+        request = {"request_id": entry["requestId"]}
+        if image is not None:
+            request["image"] = image
+        try:
+            client.prompt(session, prompt, **request)
+        except DshRpcError as error:
+            if image is None or error.code != "session/attachment-invalid":
+                raise
+            entry.pop("image")
+            save_outbox_state(checkpoint, state)
+            print("DSH rejected the WeChat image attachment; retrying as a type notice.", flush=True)
+            return
         entry["submitted"] = True
+        if image is not None:
+            entry["imageAccepted"] = True
+            entry.pop("image")
         save_outbox_state(checkpoint, state)
         print("WeChat incoming message submitted to DSH.", flush=True)
         return
@@ -662,7 +726,7 @@ def run(settings, check=False, inspect=False):
     while True:
         faults = {}
         try:
-            _, _, _, current = wx.snapshot()
+            _, _, _, current = wx.snapshot(capture_media=isinstance(client, TypertDshClient))
             if state is None:
                 initial = {"rows": current, "pending": []}
                 save_outbox_state(checkpoint, initial)
@@ -711,10 +775,15 @@ def advance_inbox(state, current, checkpoint):
             raise
         print("WeChat viewport gap: using the last stable snapshot as a new baseline.", flush=True)
         additions = []
-    pending = state["pending"] + [
-        {"id": uuid.uuid4().hex, "text": text} for direction, text in additions if direction == "incoming"
-    ]
-    updated = {"rows": current, "pending": pending}
+    pending = list(state["pending"])
+    images = getattr(current, "images", {})
+    for index, (direction, text) in enumerate(additions, len(current) - len(additions)):
+        if direction == "incoming":
+            entry = {"id": uuid.uuid4().hex, "text": text}
+            if index in images:
+                entry["image"] = images[index]
+            pending.append(entry)
+    updated = {"rows": list(current), "pending": pending}
     save_outbox_state(checkpoint, updated)
     return updated
 

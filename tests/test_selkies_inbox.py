@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -9,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "dsh-wxauto" / "scripts"))
 from wx_selkies_bridge import (BridgeError, TypertDshClient, advance_inbox,
-                               check_health, media_row, MEDIA_NOTICES, new_rows,
+                               capture_media_image, check_health, media_row, MEDIA_NOTICES, new_rows, VisibleRows,
                                receive_one, save_outbox_state)
 
 
@@ -103,6 +105,48 @@ class InboxRecoveryTests(unittest.TestCase):
                                    "[动画表情]", 152, left, right, row_top, top, bottom),
                          ("outgoing", notice))
         self.assertIsNone(media_row(image, "动画表情", 57, left, right, row_top, top, bottom))
+
+    def test_media_attachment_is_cropped_and_persisted_only_for_new_incoming_row(self):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow is required for bubble-colour mode")
+        screenshot = Image.new("RGB", (300, 190), (30, 30, 31))
+        canvas = ImageDraw.Draw(screenshot)
+        canvas.rectangle((25, 36, 44, 55), fill=(0, 255, 0))  # avatar
+        canvas.rectangle((75, 115, 124, 164), fill=(0, 0, 255))  # next row
+        canvas.rectangle((75, 40, 124, 89), fill=(255, 0, 0))  # media
+        image = capture_media_image(screenshot, 0, 300, 25, 105)
+        self.assertEqual((image["width"], image["height"]), (50, 50))
+        decoded = Image.open(io.BytesIO(base64.b64decode(image["data"])))
+        red, green, blue = decoded.getpixel((25, 25))
+        self.assertGreater(red, 240)
+        self.assertLess(max(green, blue), 15)
+
+        notice = MEDIA_NOTICES["图片"]
+        rows = VisibleRows()
+        rows.extend([("outgoing", "anchor"), ("incoming", notice), ("outgoing", notice)])
+        rows.images.update({1: image, 2: image})
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "inbox.state.json"
+            state = advance_inbox({"rows": [("outgoing", "anchor")], "pending": []}, rows, checkpoint)
+            self.assertEqual(len(state["pending"]), 1)
+            self.assertEqual(state["pending"][0]["image"], image)
+            self.assertEqual(json.loads(checkpoint.read_text())["rows"][1], ["incoming", notice])
+            rows.images[1] = {"data": "changed frame"}
+            self.assertIs(advance_inbox(state, rows, checkpoint), state)
+
+    def test_typert_prompt_contains_an_image_part(self):
+        client = TypertDshClient("http://127.0.0.1:3080", "unused")
+        with patch.object(client, "rpc") as call:
+            client.prompt("existing-session", "marker", request_id="stable", image={"data": "abc"})
+        method, payload = call.call_args.args
+        self.assertEqual(method, "session/prompt")
+        self.assertEqual(payload["requestId"], "stable")
+        self.assertEqual(payload["content"], [
+            {"type": "text", "text": "marker"},
+            {"type": "image", "mediaType": "image/jpeg", "data": "abc", "name": "wechat-message.jpg"},
+        ])
 
     def test_health_distinguishes_ready_degraded_and_stale(self):
         with tempfile.TemporaryDirectory() as directory:

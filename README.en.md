@@ -93,8 +93,11 @@ MIT — see [LICENSE](./LICENSE).
 
 This MIT-licensed fork adds a Linux backend for one open private chat
 and one existing DSH session. Outgoing replies are text. Bubble-colour mode
-can forward type notices for recognizable incoming stickers and images;
-the notice contains no image data. The Windows backend defaults to wxauto4.
+can crop the visible area of an incoming sticker or picture, excluding the
+avatars and other messages, and send it as an attachment to a vision-capable
+Typert session. Animated stickers are sent as one visible frame. If capture
+or attachment admission fails, the bridge forwards a type notice. The Windows
+backend defaults to wxauto4.
 See the [configuration and setup guide](README.md#docker-上的-linux-微信).
 
 Install Python 3.10+ and the optional screenshot dependency:
