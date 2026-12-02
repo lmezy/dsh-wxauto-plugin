@@ -1,0 +1,86 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "dsh-wxauto" / "scripts"))
+from wx_selkies_bridge import (BridgeError, TypertDshClient, advance_inbox,
+                               check_health, receive_one, save_outbox_state)
+
+
+class DshWithLostAcknowledgment(TypertDshClient):
+    def __init__(self):
+        self.requests = []
+        self.entries = []
+
+    def get_session(self, session):
+        return {"running": False}
+
+    def history(self, session, **kwargs):
+        return {"events": self.entries}
+
+    def prompt(self, session, prompt, request_id=None):
+        self.requests.append(request_id)
+        if len(self.requests) > 1:
+            return
+
+        def event(seq, kind, **data):
+            return {"event": {"seq": seq, "type": kind, "data": data}}
+
+        def content(text):
+            return [{"type": "text", "text": text}]
+
+        self.entries = [
+            event(0, "turn/start", turn=1),
+            event(1, "user/message", content=content(prompt)),
+            event(2, "assistant/message", turn=1, message={"content": content("回复")}),
+            event(3, "turn/end", turn=1, reason={"kind": "completed"}),
+        ]
+        raise OSError("acknowledgment lost")
+
+
+class InboxRecoveryTests(unittest.TestCase):
+    def test_lost_dsh_acknowledgment_reuses_persisted_request_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outbox = Path(directory)
+            checkpoint = outbox / "inbox.state.json"
+            before = [("incoming", "old"), ("outgoing", "anchor")]
+            state = advance_inbox({"rows": before, "pending": []},
+                                  [before[-1], ("incoming", "new")], checkpoint)
+            self.assertEqual(len(state["pending"]), 1)
+            client = DshWithLostAcknowledgment()
+            receive_one(client, "session", state["pending"][0], state, checkpoint, outbox, 900)
+            with self.assertRaises(OSError):
+                receive_one(client, "session", state["pending"][0], state, checkpoint, outbox, 900)
+            state = json.loads(checkpoint.read_text())
+            receive_one(client, "session", state["pending"][0], state, checkpoint, outbox, 900)
+            receive_one(client, "session", state["pending"][0], state, checkpoint, outbox, 900)
+            self.assertEqual(len(client.requests), 2)
+            self.assertEqual(client.requests[0], client.requests[1])
+            self.assertTrue(client.requests[0])
+            self.assertEqual(state["pending"], [])
+            replies = list(outbox.glob("reply-*.json"))
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(json.loads(replies[0].read_text()), {"text": "回复"})
+
+    def test_health_distinguishes_ready_degraded_and_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status = Path(directory) / "health.state.json"
+            settings = {"chat": "private", "sessionId": "session"}
+            with patch.dict(os.environ, {"DSH_WX_OUTBOX": directory}):
+                save_outbox_state(status, {"updatedAt": time.time(), "faults": []})
+                check_health(settings)
+                save_outbox_state(status, {"updatedAt": time.time(), "faults": ["wechat-send"]})
+                with self.assertRaisesRegex(BridgeError, "wechat-send"):
+                    check_health(settings)
+                save_outbox_state(status, {"updatedAt": 0, "faults": []})
+                with self.assertRaisesRegex(BridgeError, "stale"):
+                    check_health(settings)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,9 @@
 """Bridge one pinned Linux WeChat conversation to an existing DSH session."""
 import argparse
 import base64
+import difflib
 import hashlib
+import http.client
 import http.cookiejar
 import io
 import json
@@ -10,6 +12,7 @@ from pathlib import Path
 import re
 import ssl
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -22,6 +25,10 @@ class BridgeError(Exception):
 
 
 class SnapshotChanged(BridgeError):
+    pass
+
+
+class DeliveryNeedsReview(BridgeError):
     pass
 
 
@@ -56,6 +63,27 @@ def new_rows(previous, current):
     raise BridgeError("Visible message history lost its overlap")
 
 
+def normalize_draft(text):
+    return unicodedata.normalize("NFC", text).replace("\u00a0", " ")
+
+
+def delivery_key(direction, text):
+    return hashlib.sha256(
+        json.dumps([direction, normalize_draft(text)], ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def type_chunk(text, limit):
+    # X11 temporarily binds unsupported keysyms. Small batches keep the
+    # focused editor from missing part of a mapping change.
+    symbols = set()
+    for index, character in enumerate(text[:24]):
+        symbols.add(character)
+        if len(symbols) > limit:
+            return text[:index]
+    return text[:24]
+
+
 class WeChat:
     def __init__(self, settings):
         self.settings = settings
@@ -74,16 +102,28 @@ class WeChat:
         req = urllib.request.Request(self.base + path, data=body, headers={
             "Authorization": self.auth, "Content-Type": "application/json",
         })
-        with self.http.open(req, timeout=15) as response:
-            return json.load(response)
+        try:
+            with self.http.open(req, timeout=15) as response:
+                result = json.load(response)
+        except (http.client.HTTPException, json.JSONDecodeError) as error:
+            raise BridgeError("Selkies returned an incomplete or invalid response") from error
+        if not isinstance(result, dict):
+            raise BridgeError("Selkies returned an unexpected response")
+        return result
 
     def tree(self):
         desktop = self.request("desktop")
-        hits = [
+        windows = [
             window for window in desktop["windows"]
-            if matches(window, self.settings["window"]) and window["focused"]
-            and window["mapped"] and not window["minimized"]
+            if matches(window, self.settings["window"]) and window["mapped"]
         ]
+        hits = [window for window in windows if window["focused"] and not window["minimized"]]
+        if not hits and self.settings.get("refocusWindow") and len(windows) == 1:
+            window_id = windows[0]["id"]
+            self.tool("look", window=window_id)
+            hits = [window for window in self.request("desktop")["windows"]
+                    if window["id"] == window_id and matches(window, self.settings["window"])
+                    and window["focused"] and window["mapped"] and not window["minimized"]]
         if len(hits) != 1:
             raise BridgeError("Keep the configured WeChat window in the foreground")
         return self.request(f'window/{int(hits[0]["id"])}/tree')
@@ -203,30 +243,150 @@ class WeChat:
             if line.strip():
                 self.send_line(line.strip())
 
-    def send_line(self, text):
-        rect, editor, _, before = self.snapshot()
-        if editor["text"]:
-            raise BridgeError("A draft is already present in WeChat")
+    def focused_draft(self):
+        view = self.tree()
+        title = unique(view["tree"], self.settings["title"], "chat title")
+        if (title.get("text") or title.get("name")) != self.settings["chat"]:
+            raise BridgeError("The configured private chat is not open")
+        editor = unique(view["tree"], self.settings["editor"], "message editor")
+        if not editor.get("states", {}).get("editable"):
+            raise BridgeError("The configured editor must expose its editable text")
+        return view["rect"], editor, normalize_draft(editor.get("text") or "")
+
+    def clear_owned_draft(self, observed):
+        _, editor, draft = self.focused_draft()
+        if not observed or draft != observed or not editor["states"].get("focused"):
+            raise BridgeError("The bridge draft changed before recovery; leaving it untouched")
+        self.tool("key", keys="ctrl+a")
+        _, editor, draft = self.focused_draft()
+        if draft != observed or not editor["states"].get("focused"):
+            raise BridgeError("The bridge draft changed before recovery; leaving it untouched")
+        self.tool("key", keys="BackSpace")
+        if self.focused_draft()[2]:
+            raise BridgeError("Could not clear the verified bridge draft")
+
+    def prepare_draft(self, text, attempt, save, deadline):
+        rect, editor, draft = self.focused_draft()
+        if attempt.get("stage") != "typing":
+            if draft:
+                raise BridgeError("WeChat editor contains a draft")
+            attempt.update(stage="typing", draft="", target="")
+            save()
+        if "discard" in attempt:
+            if draft == attempt["discard"]:
+                self.clear_owned_draft(draft)
+                draft = ""
+            if draft:
+                raise BridgeError("WeChat editor contains a draft changed during recovery")
+            attempt.update(draft="", target="")
+            attempt.pop("discard")
+            save()
+
+        prefix, target = attempt["draft"], attempt["target"]
+        if not (draft.startswith(prefix) and target.startswith(draft)):
+            raise BridgeError("WeChat editor contains a draft outside the bridge's saved input")
         if not editor["states"].get("focused"):
             self.click(rect, editor)
-        _, editor, _, _ = self.snapshot()
-        if not editor["states"].get("focused") or editor["text"]:
-            raise BridgeError("Could not verify focus on the empty WeChat editor")
-        self.tool("type", text=text)
-        for _ in range(10):
-            rect, editor, button, _ = self.snapshot()
-            if editor["text"] == text:
-                break
-            time.sleep(0.2)
-        else:
-            raise BridgeError("Could not verify the complete WeChat draft")
-        self.click(rect, button)
-        for _ in range(10):
-            _, editor, _, after = self.snapshot()
-            if not editor["text"] and ("outgoing", text) in new_rows(before, after):
-                return
+        _, editor, current = self.focused_draft()
+        if not editor["states"].get("focused") or current != draft:
+            raise BridgeError("Could not verify focus on the unchanged WeChat draft")
+
+        limit = attempt.get("limit", 6)
+        while draft != text:
+            if time.monotonic() >= deadline:
+                return False
+            chunk = type_chunk(text[len(draft):], limit)
+            target = draft + chunk
+            attempt.update(draft=draft, target=target, limit=limit)
+            save()
+            self.tool("type", text=chunk)
+            for _ in range(3):
+                _, editor, current = self.focused_draft()
+                if current == target or not editor["states"].get("focused"):
+                    break
+                time.sleep(0.15)
+            if not editor["states"].get("focused"):
+                raise BridgeError("WeChat editor lost focus during typing")
+            if current != draft and current.startswith(draft) and target.startswith(current):
+                draft = current
+                continue
+
+            if current != draft:
+                typed = current[len(draft):]
+                resembles_chunk = difflib.SequenceMatcher(None, chunk, typed).ratio() >= 0.5
+                if not current.startswith(draft) or len(typed) > len(chunk) or not resembles_chunk:
+                    raise BridgeError("WeChat draft could not be attributed to the bridge's typing")
+                # Persist the exact observed value before touching the draft. A
+                # failed recovery may only resume against that same value.
+                attempt["discard"] = current
+                save()
+                self.clear_owned_draft(current)
+                attempt.pop("discard")
+                draft = ""
+
+            if limit == 1:
+                if draft:
+                    attempt["discard"] = draft
+                    save()
+                    self.clear_owned_draft(draft)
+                raise DeliveryNeedsReview("WeChat could not type this line reliably")
+            limit = max(1, limit // 2)
+            attempt.update(draft=draft, target=draft, limit=limit)
+            save()
+        return True
+
+    def wait_for_delivery(self, text, before):
+        expected = delivery_key("outgoing", text)
+        for _ in range(8):
+            rect, editor, button, rows = self.snapshot()
+            after = [delivery_key(direction, body) for direction, body in rows]
+            try:
+                additions = new_rows(before, after)
+            except BridgeError:
+                additions = []
+            draft = normalize_draft(editor["text"])
+            if not draft and expected in additions:
+                return True, False
             time.sleep(0.3)
-        raise BridgeError("Send outcome could not be confirmed. Check the chat before retrying.")
+        return False, draft == text and after == before
+
+    def send_line(self, text, attempt=None, save=None):
+        text = normalize_draft(text)
+        deadline = time.monotonic() + 15 if save is not None else float("inf")
+        if save is None:
+            save = lambda: None
+        if attempt is None:
+            attempt = {}
+        if "text" in attempt and attempt["text"] != text:
+            raise DeliveryNeedsReview("WeChat outbox text changed during an active send")
+        attempt["text"] = text
+        if attempt.get("stage") == "clicking":
+            delivered, unchanged = self.wait_for_delivery(text, attempt["before"])
+            if delivered:
+                return True
+            if not unchanged:
+                raise DeliveryNeedsReview("WeChat send outcome is uncertain")
+            if attempt.get("retried"):
+                self.clear_owned_draft(text)
+                raise DeliveryNeedsReview("WeChat did not accept two send attempts")
+            attempt["retried"] = True
+        else:
+            if not self.prepare_draft(text, attempt, save, deadline):
+                return False
+
+        rect, editor, button, rows = self.snapshot()
+        if normalize_draft(editor["text"]) != text:
+            raise BridgeError("WeChat draft changed before delivery")
+        before = [delivery_key(direction, body) for direction, body in rows]
+        if attempt.get("stage") == "clicking" and before != attempt["before"]:
+            raise DeliveryNeedsReview("WeChat visible messages changed during send recovery")
+        attempt.update(stage="clicking", before=before)
+        save()
+        self.click(rect, button)
+        delivered, _ = self.wait_for_delivery(text, before)
+        if not delivered:
+            raise BridgeError("WeChat send outcome is awaiting verification")
+        return True
 
 
 class TypertDshClient(DshClient):
@@ -256,6 +416,8 @@ class TypertDshClient(DshClient):
                 result = json.load(response)["result"]
         except urllib.error.URLError as error:
             raise DshError(f"DSH {endpoint} failed: {error}") from error
+        except (http.client.HTTPException, KeyError, json.JSONDecodeError) as error:
+            raise DshError(f"DSH {endpoint} returned an incomplete or invalid response") from error
         if not result["ok"]:
             error = result["error"]
             raise DshError(f"DSH {endpoint} failed: {error.get('code')}: {error.get('message')}")
@@ -272,9 +434,9 @@ class TypertDshClient(DshClient):
         })
         return {"events": [item for item in page["records"] if item.get("type") == "event"]}
 
-    def prompt(self, session_id, text, mode="queue"):
+    def prompt(self, session_id, text, mode="queue", request_id=None):
         return self.rpc("session/prompt", {
-            "requestId": str(uuid.uuid4()),
+            "requestId": request_id or str(uuid.uuid4()),
             "sessionId": session_id,
             "mode": mode,
             "content": [{"type": "text", "text": text}],
@@ -326,35 +488,39 @@ def save_outbox_state(path, value):
 
 
 def push_next(wx, directory):
-    for item in sorted(directory.glob("*.json")):
-        if item.name.endswith(".state.json"):
-            continue
+    candidates = sorted(item for item in directory.glob("*.json")
+                        if not item.name.endswith(".state.json"))
+    # Resume a half-finished send before an earlier-named job can mistake its
+    # draft for unrelated input. Prefer direct replies among untouched jobs.
+    candidates.sort(key=lambda item: (not item.with_suffix(".state.json").is_file(),
+                                      not item.name.startswith("reply-")))
+    for item in candidates:
         state_path = item.with_suffix(".state.json")
         try:
             payload = json.loads(item.read_text(encoding="utf-8"))
             lines = [line.strip() for line in payload["text"].splitlines() if line.strip()]
             state = (json.loads(state_path.read_text(encoding="utf-8"))
-                     if state_path.exists() else {"next": 0, "sending": False})
+                     if state_path.exists() else {"next": 0})
             index = state["next"]
-            if state["sending"]:
-                item.rename(item.with_suffix(".needs-review"))
-                print(f"WeChat push needs delivery review: {item.name}", flush=True)
-                return
+            if state.get("sending"):
+                # Old checkpoints could not distinguish typing from delivery.
+                raise DeliveryNeedsReview("Legacy send outcome is uncertain")
             if not 0 <= index <= len(lines):
                 raise ValueError("invalid delivery progress")
-            for i in range(index, len(lines)):
-                _, editor, _, _ = wx.snapshot()
-                if editor["text"]:
-                    raise BridgeError("WeChat editor contains a draft")
-                save_outbox_state(state_path, {"next": i, "sending": True})
-                wx.send_line(lines[i])
-                save_outbox_state(state_path, {"next": i + 1, "sending": False})
+            if index < len(lines):
+                attempt = state.setdefault("attempt", {})
+                if not wx.send_line(lines[index], attempt, lambda: save_outbox_state(state_path, state)):
+                    return
+                index += 1
+                save_outbox_state(state_path, {"next": index})
+                if index < len(lines):
+                    return
             item.unlink()
             state_path.unlink(missing_ok=True)
-            print(f"WeChat proactive push delivered: {item.name}", flush=True)
-        except (KeyError, TypeError, ValueError) as error:
+            print(f"WeChat outbox message delivered: {item.name}", flush=True)
+        except (DeliveryNeedsReview, KeyError, TypeError, ValueError) as error:
             item.rename(item.with_suffix(".needs-review"))
-            print(f"Invalid WeChat push {item.name}: {type(error).__name__}", flush=True)
+            print(f"WeChat outbox message needs review: {item.name} ({error})", flush=True)
         return
 
 
@@ -367,8 +533,18 @@ def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
         history = events(client, session)
         entry["since"] = history[-1]["event"]["seq"] if history else -1
         entry["started"] = time.time()
+        if isinstance(client, TypertDshClient):
+            entry["requestId"] = "wxauto-selkies-" + entry["id"]
         save_outbox_state(checkpoint, state)
-        client.prompt(session, prompt)
+        if "requestId" not in entry:
+            client.prompt(session, prompt)
+            print("WeChat incoming message submitted to DSH.", flush=True)
+        return
+    if entry.get("requestId") and not entry.get("submitted") and time.time() - entry["started"] < timeout:
+        # Typert deduplicates requestId against the session log and the pending inbox.
+        client.prompt(session, prompt, request_id=entry["requestId"])
+        entry["submitted"] = True
+        save_outbox_state(checkpoint, state)
         print("WeChat incoming message submitted to DSH.", flush=True)
         return
     try:
@@ -389,6 +565,23 @@ def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
     save_outbox_state(checkpoint, state)
 
 
+def state_directory(settings):
+    key = hashlib.sha256(json.dumps([settings["sessionId"], settings["chat"]]).encode()).hexdigest()[:16]
+    home = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
+    override = os.environ.get("DSH_WX_OUTBOX")
+    return Path(override) if override else home / "wxauto-selkies" / key
+
+
+def check_health(settings):
+    status = json.loads((state_directory(settings) / "health.state.json").read_text(encoding="utf-8"))
+    age = time.time() - status["updatedAt"]
+    if age > max(90, 3 * settings.get("pollSeconds", 3)) or age < -30:
+        raise BridgeError("WeChat bridge heartbeat is stale")
+    if status["faults"]:
+        raise BridgeError("WeChat bridge degraded: " + ", ".join(status["faults"]))
+    print("WeChat bridge heartbeat and queues healthy.")
+
+
 def run(settings, check=False, inspect=False):
     wx = WeChat(settings)
     if inspect:
@@ -400,65 +593,86 @@ def run(settings, check=False, inspect=False):
     cookie_file = os.environ.get("DSH_WEB_COOKIE_FILE")
     client = (TypertDshClient(settings.get("dshBase"), cookie_file) if cookie_file
               else DshClient(base=settings.get("dshBase")))
-    if client.get_session(session) is None:
-        raise BridgeError("The configured DSH session is unavailable")
-    _, _, _, previous = wx.snapshot()
     if check:
+        if client.get_session(session) is None:
+            raise BridgeError("The configured DSH session is unavailable")
+        _, _, _, previous = wx.snapshot()
         if {direction for direction, _ in previous} != {"incoming", "outgoing"}:
             raise BridgeError("Show one incoming and one outgoing text message to verify direction selectors")
         print(f"WeChat chat and DSH session found. Visible text rows: {len(previous)}.")
         return
-    outbox_path = os.environ.get("DSH_WX_OUTBOX")
-    key = hashlib.sha256(json.dumps([session, settings["chat"]]).encode()).hexdigest()[:16]
-    home = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh"))
-    outbox = Path(outbox_path) if outbox_path else home / "wxauto-selkies" / key
+    outbox = state_directory(settings)
     outbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     poll_interval = settings.get("pollSeconds", 3)
     task_timeout = settings.get("taskTimeout", 900)
     if not (1 <= poll_interval <= 60 and 10 <= task_timeout <= 3600):
         raise BridgeError("Set pollSeconds to 1–60 and taskTimeout to 10–3600")
     checkpoint = outbox / "inbox.state.json"
-    if checkpoint.exists():
-        state = json.loads(checkpoint.read_text(encoding="utf-8"))
-    else:
-        state = {"rows": previous, "pending": []}
-        save_outbox_state(checkpoint, state)
-    print("Linux WeChat bridge ready; resuming from the inbox checkpoint.", flush=True)
-    last_error = None
+    state = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else None
+    health_path = outbox / "health.state.json"
+    heartbeat = 0
+    last_dsh_check = 0
+    dsh_health = None
+    previous_faults = {}
+    print("Linux WeChat bridge started; checking the inbox and outbox.", flush=True)
     while True:
-        time.sleep(poll_interval)
+        faults = {}
         try:
             _, _, _, current = wx.snapshot()
-            previous = [tuple(row) for row in state["rows"]]
-            if previous and not current:
-                continue
-            try:
-                additions = new_rows(previous, current)
-            except BridgeError:
-                # Keep the saved cursor until an overlapping view returns.
-                # A legacy baseline may be entirely gone after a long outage.
-                if not state.get("gap") or [tuple(row) for row in state["gap"]] != current:
-                    state["gap"] = current
-                    save_outbox_state(checkpoint, state)
-                    raise
-                print("WeChat viewport gap: using the last stable snapshot as a new baseline.", flush=True)
-                additions = []
-            state.pop("gap", None)
-            pending = state["pending"]
-            pending.extend({"id": uuid.uuid4().hex, "text": text} for direction, text in additions
-                           if direction == "incoming")
-            changed = current != previous
-            state["rows"] = current
-            if changed:
-                save_outbox_state(checkpoint, state)
-            if pending:
-                receive_one(client, session, pending[0], state, checkpoint, outbox, task_timeout)
-            push_next(wx, outbox)
-            last_error = None
+            if state is None:
+                initial = {"rows": current, "pending": []}
+                save_outbox_state(checkpoint, initial)
+                state = initial
+            else:
+                state = advance_inbox(state, current, checkpoint)
+        except (BridgeError, OSError) as error:
+            faults["wechat-read"] = str(error)
+        try:
+            if state and state["pending"]:
+                receive_one(client, session, state["pending"][0], state, checkpoint, outbox, task_timeout)
+            if time.monotonic() - last_dsh_check >= 30 or not last_dsh_check:
+                last_dsh_check = time.monotonic()
+                dsh_health = None if client.get_session(session) else "Configured DSH session unavailable"
         except (BridgeError, DshError, OSError) as error:
-            if str(error) != last_error:
-                print(f"WeChat bridge will retry: {error}", flush=True)
-                last_error = str(error)
+            dsh_health = str(error)
+        if dsh_health:
+            faults["dsh"] = dsh_health
+        try:
+            push_next(wx, outbox)
+        except (BridgeError, OSError) as error:
+            faults["wechat-send"] = str(error)
+        if faults != previous_faults:
+            for phase, error in faults.items():
+                if previous_faults.get(phase) != error:
+                    print(f"WeChat bridge will retry ({phase}): {error}", flush=True)
+            for phase in previous_faults.keys() - faults.keys():
+                print(f"WeChat bridge recovered ({phase}).", flush=True)
+        if faults != previous_faults or not heartbeat or time.monotonic() - heartbeat >= 25:
+            save_outbox_state(health_path, {"updatedAt": time.time(), "faults": sorted(faults)})
+            heartbeat = time.monotonic()
+        previous_faults = faults
+        time.sleep(poll_interval)
+
+
+def advance_inbox(state, current, checkpoint):
+    previous = [tuple(row) for row in state["rows"]]
+    if current == previous or not current:
+        return state
+    try:
+        additions = new_rows(previous, current)
+    except BridgeError:
+        if [tuple(row) for row in state.get("gap", [])] != current:
+            state["gap"] = current
+            save_outbox_state(checkpoint, state)
+            raise
+        print("WeChat viewport gap: using the last stable snapshot as a new baseline.", flush=True)
+        additions = []
+    pending = state["pending"] + [
+        {"id": uuid.uuid4().hex, "text": text} for direction, text in additions if direction == "incoming"
+    ]
+    updated = {"rows": current, "pending": pending}
+    save_outbox_state(checkpoint, updated)
+    return updated
 
 
 def main():
@@ -467,12 +681,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--inspect", action="store_true")
+    mode.add_argument("--health", action="store_true")
     args = parser.parse_args()
     if not args.config:
         parser.error("set DSH_WX_SELKIES_CONFIG or pass --config")
     try:
         with open(args.config, encoding="utf-8-sig") as file:
             settings = json.load(file)
+        if args.health:
+            check_health(settings)
+            return
         fields = ("window",) if args.inspect else (
             "window", "title", "messages", "editor", "send", "row",
         )
