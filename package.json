@@ -41,7 +41,8 @@
     "README.md",
     "README.en.md",
     "CHANGELOG.md",
-    "install.ps1"
+    "install.ps1",
+    "tools/prepare-dsh-animated-gif.mjs"
   ],
   "repository": {
     "type": "git",

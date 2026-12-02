@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "dsh-wxauto" / "scripts"))
 from wx_selkies_bridge import (BridgeError, TypertDshClient, advance_inbox,
-                               capture_media_image, check_health, media_row, MEDIA_NOTICES, new_rows, VisibleRows,
+                               capture_media_image, check_health, encode_animation, media_row, MEDIA_NOTICES, new_rows, VisibleRows,
                                receive_one, save_outbox_state)
 
 
@@ -135,6 +135,59 @@ class InboxRecoveryTests(unittest.TestCase):
             self.assertEqual(json.loads(checkpoint.read_text())["rows"][1], ["incoming", notice])
             rows.images[1] = {"data": "changed frame"}
             self.assertIs(advance_inbox(state, rows, checkpoint), state)
+
+    def test_animation_retains_moving_frames_and_adds_ordered_storyboard(self):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow is required for animation capture")
+        background = (30, 30, 31)
+        samples = []
+        for i, color in enumerate(((250, 30, 20), (20, 180, 250), (255, 190, 20))):
+            frame = Image.new("RGB", (180, 100), background)
+            ImageDraw.Draw(frame).rectangle((i * 20 + 10, 30, i * 20 + 59, 79), fill=color)
+            samples.append((1 + i * 0.2, frame))
+        attachment = encode_animation(samples, background)
+        self.assertEqual(attachment["mediaType"], "image/gif")
+        original = Image.open(io.BytesIO(base64.b64decode(attachment["data"])))
+        self.assertEqual(original.n_frames, 3)
+        self.assertEqual(original.size, (90, 50))
+        original.seek(1)
+        self.assertEqual(original.convert("RGB").getpixel((40, 25)), (20, 180, 250))
+        sheet = Image.open(io.BytesIO(base64.b64decode(attachment["storyboard"]["data"])))
+        self.assertGreater(sheet.width, 3 * original.width)
+        self.assertIsNone(encode_animation([samples[0], samples[0]], background))
+
+        client = TypertDshClient("http://127.0.0.1:3080", "unused")
+        with patch.object(client, "rpc") as call:
+            client.prompt("existing-session", "marker", image={**attachment, "receiptId": "staged-gif"})
+        content = call.call_args.args[1]["content"]
+        self.assertEqual(content[1]["mediaType"], "image/jpeg")
+        self.assertEqual(content[2], {"type": "file", "receiptId": "staged-gif"})
+        with patch.object(client, "rpc") as native_call:
+            client.prompt("existing-session", "marker", image={**attachment, "native": True})
+        self.assertEqual([p.get("mediaType") for p in native_call.call_args.args[1]["content"]],
+                         [None, "image/gif", "image/jpeg"])
+
+    def test_new_animation_automatically_captures_once(self):
+        rows = VisibleRows()
+        rows.extend([("incoming", "anchor"), ("incoming", MEDIA_NOTICES["动画表情"])])
+        rows.images[1] = {"data": "single"}
+        rows.animations[1] = "verified-animation"
+        clip = {"data": "gif", "native": True, "storyboard": {"data": "ordered-frames"}}
+        calls = []
+
+        def capture(context):
+            calls.append(context)
+            return clip
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "inbox.state.json"
+            before = {"rows": [rows[0]], "pending": []}
+            state = advance_inbox(before, rows, checkpoint, capture)
+            self.assertEqual(state["pending"][0]["image"], clip)
+            self.assertIs(advance_inbox(state, rows, checkpoint, capture), state)
+            self.assertEqual(calls, ["verified-animation"])
 
     def test_typert_prompt_contains_an_image_part(self):
         client = TypertDshClient("http://127.0.0.1:3080", "unused")

@@ -95,8 +95,11 @@ This MIT-licensed fork adds a Linux backend for one open private chat
 and one existing DSH session. Outgoing replies are text. Bubble-colour mode
 can crop the visible area of an incoming sticker or picture, excluding the
 avatars and other messages, and send it as an attachment to a vision-capable
-Typert session. Animated stickers are sent as one visible frame. If capture
-or attachment admission fails, the bridge forwards a type notice. The Windows
+Typert session. For a fully visible animated sticker, the bridge samples up to
+18 seconds and submits a playable GIF file plus an ordered storyboard image.
+The GIF is a recording of the desktop, not the original WeChat asset. If file
+upload is unavailable, the bridge sends the storyboard alone. If capture fails,
+it sends a type notice. The Windows
 backend defaults to wxauto4.
 See the [configuration and setup guide](README.md#docker-上的-linux-微信).
 
@@ -128,3 +131,11 @@ wxauto:
 Mount the DSH data directory persistently so the inbox checkpoint survives
 container recreation. `DSH_WX_OUTBOX` can instead point to a private, writable
 directory dedicated to this bridge. Run only one instance per WeChat desktop.
+
+On the verified DSH 0.2.1-rc.3 build, the optional
+`tools/prepare-dsh-animated-gif.mjs` patch enables bounded animated GIFs as
+native image attachments. It emits patched source on stdout after checking
+the installed module's SHA-256. Back up the deployed module and recheck
+compatibility after upgrades. After installing the patch and restarting DSH,
+set `"nativeGif": true` in the Selkies config. The ordered storyboard is
+retained so animation understanding does not depend on the model's GIF decoder.

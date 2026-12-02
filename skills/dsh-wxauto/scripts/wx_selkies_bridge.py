@@ -104,28 +104,84 @@ class VisibleRows(list):
         super().__init__()
         # Keep image bytes out of both viewport identity and its checkpoint.
         self.images = {}
+        self.animations = {}
 
 
-def capture_media_image(image, left, right, y0, y1):
-    from PIL import Image, ImageChops
+def media_region(image, left, right, y0, y1):
 
     # Leave both avatar gutters outside the image and stay within this row.
     x0, x1 = left + 64, right - 64
-    if not (0 <= x0 < x1 <= image.width and 0 <= y0 < y1 <= image.height):
+    if not (0 <= left < x0 < x1 < right <= image.width and 0 <= y0 < y1 <= image.height):
         return None
-    crop = image.crop((x0, y0, x1, y1))
-    background = image.getpixel((right - 24, (y0 + y1) // 2))
+    return image.crop((x0, y0, x1, y1)), image.getpixel((right - 24, (y0 + y1) // 2))
+
+
+def media_bounds(crop, background):
+    from PIL import Image, ImageChops
+
     mask = ImageChops.difference(crop, Image.new("RGB", crop.size, background))
     mask = mask.convert("L").point(lambda value: 255 if value > 12 else 0)
-    bounds = mask.getbbox()
+    return mask.getbbox()
+
+
+def encode_media(crop, fmt, **options):
+    buffer = io.BytesIO()
+    crop.save(buffer, format=fmt, **options)
+    return {"data": base64.b64encode(buffer.getvalue()).decode("ascii"),
+            "width": crop.width, "height": crop.height}
+
+
+def capture_media_image(image, left, right, y0, y1):
+    region = media_region(image, left, right, y0, y1)
+    if not region:
+        return None
+    crop, background = region
+    bounds = media_bounds(crop, background)
     if not bounds or bounds[2] - bounds[0] < 12 or bounds[3] - bounds[1] < 12:
         return None
     crop = crop.crop(bounds)
     crop.thumbnail((768, 768))
-    buffer = io.BytesIO()
-    crop.save(buffer, format="JPEG", quality=88, optimize=True)
-    return {"data": base64.b64encode(buffer.getvalue()).decode("ascii"),
-            "width": crop.width, "height": crop.height}
+    return encode_media(crop, "JPEG", quality=88, optimize=True)
+
+
+def encode_animation(samples, background):
+    from PIL import Image, ImageChops
+
+    bounds = [box for _, frame in samples if (box := media_bounds(frame, background))]
+    if not bounds:
+        return None
+    union = (min(b[0] for b in bounds), min(b[1] for b in bounds),
+             max(b[2] for b in bounds), max(b[3] for b in bounds))
+    frames, times = [], []
+    for timestamp, image in samples:
+        frame = image.crop(union)
+        frame.thumbnail((384, 384))
+        if not frames or ImageChops.difference(frames[-1], frame).getbbox():
+            frames.append(frame)
+            times.append(timestamp)
+    if len(frames) < 2:
+        return None
+    end = max(samples[-1][0] + 0.14, times[-1] + 0.14)
+    durations = [max(20, round((b - a) * 1000)) for a, b in zip(times, times[1:] + [end])]
+    animation = encode_media(frames[0], "GIF", save_all=True, append_images=frames[1:],
+                             duration=durations, loop=0, optimize=True)
+    animation["mediaType"] = "image/gif"
+
+    # A vision backend may decode a GIF as a still. Include a compact ordered
+    # storyboard so its attention does not depend on animated-GIF support.
+    count = min(8, len(frames))
+    selected = [frames[round(i * (len(frames) - 1) / (count - 1))] for i in range(count)]
+    width, height = frames[0].size
+    scale = min(1, 180 / max(width, height))
+    tile = (max(1, round(width * scale)), max(1, round(height * scale)))
+    columns = min(4, count)
+    sheet = Image.new("RGB", (columns * (tile[0] + 8),
+                             ((count + columns - 1) // columns) * (tile[1] + 8)), (255, 255, 255))
+    for i, frame in enumerate(selected):
+        sheet.paste(frame.resize(tile), ((i % columns) * (tile[0] + 8) + 4,
+                                        (i // columns) * (tile[1] + 8) + 4))
+    animation["storyboard"] = encode_media(sheet, "JPEG", quality=85, optimize=True)
+    return animation
 
 
 def same_visible_row(old, new):
@@ -203,7 +259,7 @@ class WeChat:
             raise BridgeError("Keep the configured WeChat window in the foreground")
         return self.request(f'window/{int(hits[0]["id"])}/tree')
 
-    def bubble_rows(self, view, message_list, capture_media=False):
+    def screenshot(self, view):
         from PIL import Image
 
         result = self.request("tool", {"name": "screenshot", "arguments": {"window": view["id"]}})
@@ -213,11 +269,38 @@ class WeChat:
         window = view["rect"]
         if image.size != (window["w"], window["h"]):
             raise BridgeError("WeChat screenshot geometry changed")
+        return image
+
+    def verify_media_view(self, view, message_list):
         check = self.tree()
         check_list = unique(check["tree"], self.settings["messages"], "message list")
-        if check["id"] != view["id"] or check["rect"] != window or check_list != message_list:
+        if check["id"] != view["id"] or check["rect"] != view["rect"] or check_list != message_list:
             raise SnapshotChanged("WeChat chat changed during the screenshot")
 
+    def capture_animation(self, context):
+        view, message_list, area, region = context
+        first, background = region
+        start = time.monotonic()
+        samples = [(start, first)]
+        while len(samples) < 90 and time.monotonic() - start < 18:
+            time.sleep(max(0, samples[-1][0] + 0.20 - time.monotonic()))
+            try:
+                self.verify_media_view(view, message_list)
+                frame = self.screenshot(view)
+                self.verify_media_view(view, message_list)
+            except (SnapshotChanged, OSError):
+                break
+            crop, _ = media_region(frame, *area)
+            samples.append((time.monotonic(), crop))
+        animation = encode_animation(samples, background)
+        if animation and self.settings.get("nativeGif"):
+            animation["native"] = True
+        return animation
+
+    def bubble_rows(self, view, message_list, capture_media=False):
+        image = self.screenshot(view)
+        self.verify_media_view(view, message_list)
+        window = view["rect"]
         bounds = message_list["bounds"]
         left = bounds["x"] - window["x"]
         right = left + bounds["w"]
@@ -240,9 +323,14 @@ class WeChat:
             media = media_row(image, text, box["h"], left, right, row_top, top, bottom)
             if media is not None:
                 if capture_media and media[0] == "incoming":
-                    attachment = capture_media_image(image, left, right, y0, y1)
+                    area = (left, right, y0, y1)
+                    attachment = capture_media_image(image, *area)
                     if attachment:
                         result.images[len(result)] = attachment
+                        if (media[1] == MEDIA_NOTICES["动画表情"]
+                                and y0 == row_top and y1 == row_top + box["h"]):
+                            result.animations[len(result)] = (view, message_list, area,
+                                                              media_region(image, *area))
                 result.append(media)
                 continue
             regions = {"incoming": (left + 72, left + 118), "outgoing": (right - 118, right - 74)}
@@ -479,10 +567,12 @@ class TypertDshClient(DshClient):
         super().__init__(base=base)
         self.cookie_file = cookie_file
 
-    def rpc(self, method, payload=None, timeout=None):
+    def authenticated_opener(self):
         cookies = http.cookiejar.MozillaCookieJar(self.cookie_file)
         cookies.load()
-        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(cookies))
+        return urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(cookies))
+
+    def rpc(self, method, payload=None, timeout=None):
         endpoint = method.replace(".", "/")
         argument = "_request" if endpoint == "session/list" else "request"
         content = json.dumps({
@@ -496,7 +586,7 @@ class TypertDshClient(DshClient):
             headers={"Content-Type": "application/json"}, method="POST",
         )
         try:
-            with opener.open(req, timeout=timeout or self.timeout) as response:
+            with self.authenticated_opener().open(req, timeout=timeout or self.timeout) as response:
                 result = json.load(response)["result"]
         except urllib.error.URLError as error:
             raise DshError(f"DSH {endpoint} failed: {error}") from error
@@ -520,11 +610,42 @@ class TypertDshClient(DshClient):
         })
         return {"events": [item for item in page["records"] if item.get("type") == "event"]}
 
+    def upload_animation(self, session_id, data):
+        query = urllib.parse.urlencode({"sessionId": session_id, "name": "wechat-sticker.gif"})
+        req = urllib.request.Request(
+            f"{self.base}/api/session/uploadFileBinary?{query}",
+            data=base64.b64decode(data, validate=True),
+            headers={"Content-Type": "application/octet-stream"}, method="POST",
+        )
+        try:
+            with self.authenticated_opener().open(req, timeout=self.timeout) as response:
+                result = json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code in {403, 404, 405}:
+                return None
+            raise DshError(f"DSH GIF upload failed: HTTP {error.code}") from error
+        if not result.get("ok"):
+            return None
+        receipt = (result.get("value") or {}).get("receiptId")
+        if not isinstance(receipt, str) or not receipt:
+            raise DshError("DSH GIF upload returned no file receipt")
+        return receipt
+
     def prompt(self, session_id, text, mode="queue", request_id=None, image=None):
         content = [{"type": "text", "text": text}]
         if image is not None:
-            content.append({"type": "image", "mediaType": "image/jpeg",
-                            "data": image["data"], "name": "wechat-message.jpg"})
+            if image.get("storyboard"):
+                if image.get("native"):
+                    content.append({"type": "image", "mediaType": "image/gif",
+                                    "data": image["data"], "name": "wechat-sticker.gif"})
+                content.append({"type": "image", "mediaType": "image/jpeg",
+                                "data": image["storyboard"]["data"], "name": "wechat-storyboard.jpg"})
+                if not image.get("native"):
+                    content.append({"type": "file", "receiptId": image["receiptId"]})
+            else:
+                filename = "wechat-storyboard.jpg" if image.get("orderedFrames") else "wechat-message.jpg"
+                content.append({"type": "image", "mediaType": "image/jpeg",
+                                "data": image["data"], "name": filename})
         return self.rpc("session/prompt", {
             "requestId": request_id or str(uuid.uuid4()),
             "sessionId": session_id,
@@ -617,8 +738,18 @@ def push_next(wx, directory):
 def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
     text = entry["text"]
     image = entry.get("image") if isinstance(client, TypertDshClient) else None
-    if image is not None or entry.get("imageAccepted"):
-        text = text.replace("，画面内容未提供]", "，附件是该消息在微信里的可见画面]")
+    mode = entry.get("imageAccepted")
+    if image is not None:
+        mode = "animation" if image.get("storyboard") else "storyboard" if image.get("orderedFrames") else "image"
+        if mode == "animation" and image.get("native"):
+            mode = "native-animation"
+    if mode:
+        caption = {
+            "animation": "，附件包括从微信录制的 GIF 文件和分镜；分镜按从左到右、从上到下的顺序排列]",
+            "native-animation": "，附件包括从微信录制的 GIF 和分镜；分镜按从左到右、从上到下的顺序排列]",
+            "storyboard": "，附件是动图分镜；按从左到右、从上到下的顺序排列]",
+        }.get(mode, "，附件是该消息在微信里的可见画面]")
+        text = text.replace("，画面内容未提供]", caption)
     prompt = f'<wechat_private_message id="{entry["id"]}">\n{text}\n</wechat_private_message>'
     if not entry.get("started"):
         session_info = client.get_session(session)
@@ -638,19 +769,36 @@ def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
         # Typert deduplicates requestId against the session log and the pending inbox.
         request = {"request_id": entry["requestId"]}
         if image is not None:
+            if image.get("storyboard") and not image.get("native") and not image.get("receiptId"):
+                receipt = client.upload_animation(session, image["data"])
+                if not receipt:
+                    entry["image"] = {**image["storyboard"], "orderedFrames": True}
+                    save_outbox_state(checkpoint, state)
+                    print("DSH file upload unavailable; using the sticker storyboard.", flush=True)
+                    return
+                image["receiptId"] = receipt
+                save_outbox_state(checkpoint, state)
             request["image"] = image
         try:
             client.prompt(session, prompt, **request)
         except DshRpcError as error:
             if image is None or error.code != "session/attachment-invalid":
                 raise
-            entry.pop("image")
+            if image.get("storyboard"):
+                if (not image.get("native") and error.details.get("reason") == "FILE_NOT_STAGED"
+                        and not image.get("restaged")):
+                    image.pop("receiptId", None)
+                    image["restaged"] = True
+                else:
+                    entry["image"] = {**image["storyboard"], "orderedFrames": True}
+            else:
+                entry.pop("image")
             save_outbox_state(checkpoint, state)
-            print("DSH rejected the WeChat image attachment; retrying as a type notice.", flush=True)
+            print("DSH rejected the WeChat image attachment; using the available fallback.", flush=True)
             return
         entry["submitted"] = True
         if image is not None:
-            entry["imageAccepted"] = True
+            entry["imageAccepted"] = mode
             entry.pop("image")
         save_outbox_state(checkpoint, state)
         print("WeChat incoming message submitted to DSH.", flush=True)
@@ -732,7 +880,7 @@ def run(settings, check=False, inspect=False):
                 save_outbox_state(checkpoint, initial)
                 state = initial
             else:
-                state = advance_inbox(state, current, checkpoint)
+                state = advance_inbox(state, current, checkpoint, wx.capture_animation)
         except (BridgeError, OSError) as error:
             faults["wechat-read"] = str(error)
         try:
@@ -762,7 +910,7 @@ def run(settings, check=False, inspect=False):
         time.sleep(poll_interval)
 
 
-def advance_inbox(state, current, checkpoint):
+def advance_inbox(state, current, checkpoint, capture_animation=None):
     previous = [tuple(row) for row in state["rows"]]
     if current == previous or not current:
         return state
@@ -777,11 +925,19 @@ def advance_inbox(state, current, checkpoint):
         additions = []
     pending = list(state["pending"])
     images = getattr(current, "images", {})
+    animations = getattr(current, "animations", {})
     for index, (direction, text) in enumerate(additions, len(current) - len(additions)):
         if direction == "incoming":
             entry = {"id": uuid.uuid4().hex, "text": text}
             if index in images:
                 entry["image"] = images[index]
+                if capture_animation and index in animations:
+                    try:
+                        clip = capture_animation(animations[index])
+                    except (BridgeError, OSError):
+                        clip = None
+                    if clip:
+                        entry["image"] = clip
             pending.append(entry)
     updated = {"rows": list(current), "pending": pending}
     save_outbox_state(checkpoint, updated)

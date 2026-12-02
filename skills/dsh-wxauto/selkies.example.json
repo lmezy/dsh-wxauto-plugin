@@ -9,6 +9,7 @@
   "editor": {"role": "text", "name": "替换为目标私聊的精确名称"},
   "send": {"role": "button", "name": "发送"},
   "bubbleColors": {"incoming": [47, 47, 48], "outgoing": [53, 210, 141]},
+  "nativeGif": false,
   "pollSeconds": 5,
   "taskTimeout": 900
 }

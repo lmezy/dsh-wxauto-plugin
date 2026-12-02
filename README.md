@@ -198,7 +198,7 @@ wxauto 官方声明代码仅用于 UIAutomation 技术交流学习，禁止用�
 
 ## Docker 上的 Linux 微信
 
-Linux 后端通过 WeChat Selkies 的 Pelorus API，将一个已打开的私聊与一个已有 DSH 会话双向接通。Linux 后端发送文字。启用气泡颜色识别并使用支持图片的 DSH Typert 会话时，桥接会把收到的图片或表情在窗口里的可见画面裁成附件，避开头像和相邻消息。动画表情只取一帧，画面无法裁取或 DSH 拒收附件时使用类型提示。Windows 后端默认选择 wxauto4。需要 Python 3.10+，用气泡颜色识别方向时需要 Pillow。建议使用独立微信账号和低权限 DSH 会话。
+Linux 后端通过 WeChat Selkies 的 Pelorus API，将一个已打开的私聊与一个已有 DSH 会话双向接通。Linux 后端发送文字。启用气泡颜色识别并使用支持图片的 DSH Typert 会话时，桥接会把收到的图片或表情在窗口里的可见画面裁成附件，避开头像和相邻消息。动态表情完整显示时，桥接会从窗口采样最多 18 秒，生成可播放的 GIF 文件和按时间排序的分镜。DSH 以普通文件保留 GIF，以图片把分镜交给模型。如果采样期间消息移出视野，只保留已采到的画面。GIF 文件上传不可用时会转发分镜，画面无法裁取时会转发类型提示。Windows 后端默认选择 wxauto4。需要 Python 3.10+，用气泡颜色识别方向时需要 Pillow。建议使用独立微信账号和低权限 DSH 会话。
 
 1. 使用启用了 Pelorus 的 [WeChat Selkies](https://github.com/nickrunning/wechat-selkies) 镜像。在浏览器桌面里扫码登录小号，打开与主号的私聊，双方各发一条测试文字，把消息列表滚动到底，并保持窗口在前台。
 2. 在 DSH 容器中设置这些环境变量。HTTPS 证书需由系统信任，或通过 `DSH_WX_SELKIES_CA_FILE` 指向容器内的 CA PEM。账号密码使用 Selkies 网页桌面的 HTTP Basic 凭据。
@@ -236,3 +236,9 @@ Linux 后端通过 WeChat Selkies 的 Pelorus API，将一个已打开的私聊�
 在 NAS 实测的微信 4.1.13 深色界面中，消息列表节点只给正文和每行的位置。可配置 `bubbleColors`（`{"incoming":[47,47,48],"outgoing":[53,210,141]}`）使用窗口截图校验气泡方向。开启此模式需安装 Pillow，`incoming`、`outgoing` 和 `body` 三个节点选择器改由气泡识别处理。主题、界面缩放或版本变化后重新执行 `--check`。多行回复逐行确认后发出。
 
 使用新版 DSH Typert RPC 时，将通过 DSH 登录流程取得的 Netscape cookie 文件以只读方式挂载，并设置 `DSH_WEB_COOKIE_FILE`。桥会在每次调用时读取该文件，方便原子替换续期。使用旧版 RPC 的环境可留空此变量。
+
+### DSH 原生 GIF 模式
+
+默认的兼容方式保留录制的 GIF 文件，同时提交分镜给模型。对经过验证的 DSH 0.2.1-rc.3，可用 `tools/prepare-dsh-animated-gif.mjs` 生成附件运行库的补丁。这个脚本先校验原模块的 SHA-256，只把生成后的代码输出到标准输出。升级 DSH 后需重新核实兼容性。
+
+备份并部署补丁到实际运行的 DSH，重启 DSH 后，在 Selkies 配置里设 `"nativeGif": true` 并重启桥接。该模式把 GIF 作为原生图像提交，同时附上分镜，让模型可以按顺序看多个画面。补丁仍限制 GIF 编码大小、帧数和总解码像素，超出模型请求预算的 GIF 会报错提示。Linux 微信通道录制的是可见窗口画面。
