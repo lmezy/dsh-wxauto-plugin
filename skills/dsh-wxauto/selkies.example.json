@@ -1,0 +1,14 @@
+{
+  "window": {"app_id": "wechat"},
+  "chat": "替换为目标私聊的精确名称",
+  "sessionId": "替换为已有的DSH会话ID",
+  "dshBase": "http://127.0.0.1:3080",
+  "title": {"role": "label", "name": "替换为目标私聊的精确名称", "children": []},
+  "messages": {"role": "list", "name": "消息"},
+  "row": {"role": "list item"},
+  "editor": {"role": "text", "name": "替换为目标私聊的精确名称"},
+  "send": {"role": "button", "name": "发送"},
+  "bubbleColors": {"incoming": [47, 47, 48], "outgoing": [53, 210, 141]},
+  "pollSeconds": 5,
+  "taskTimeout": 900
+}

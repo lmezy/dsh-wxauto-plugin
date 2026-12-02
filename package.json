@@ -1,7 +1,7 @@
 {
   "name": "@dsh-user/dsh-wxauto",
-  "version": "0.3.7",
-  "description": "DSH 微信自动化插件：任务进度微信推送、消息监听、微信⇄DSH 双向桥（设置页开关+配置）。基于 wxauto4。",
+  "version": "0.4.0",
+  "description": "DSH 微信自动化插件：任务进度微信推送、消息监听、微信⇄DSH 双向桥（设置页开关+配置）。支持 Windows wxauto4 和 Linux WeChat Selkies。",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -45,11 +45,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/br1nosense/dsh-wxauto-plugin.git"
+    "url": "git+https://github.com/lmezy/dsh-wxauto-plugin.git"
   },
-  "homepage": "https://github.com/br1nosense/dsh-wxauto-plugin#readme",
+  "homepage": "https://github.com/lmezy/dsh-wxauto-plugin#readme",
   "bugs": {
-    "url": "https://github.com/br1nosense/dsh-wxauto-plugin/issues"
+    "url": "https://github.com/lmezy/dsh-wxauto-plugin/issues"
   },
   "keywords": [
     "dsh-plugin",

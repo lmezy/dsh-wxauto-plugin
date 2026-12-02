@@ -1,5 +1,6 @@
 /** @dsh-user/dsh-wxauto 服务与插件的类型定义。 */
 export interface WxautoConfig {
+  backend?: "wxauto4" | "selkies";
   /** DSH web 地址（默认 DSH_WEB_URL 或 http://127.0.0.1:3080）。 */
   dshBase?: string;
   /** 新会话工作目录。 */

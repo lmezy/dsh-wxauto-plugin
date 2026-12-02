@@ -1,8 +1,10 @@
 # dsh-wxauto-plugin — DSH 微信汇报与监听插件
 
-基于 **wxauto4**（Python 免费版，支持微信 4.1.x 客户端）的 DSH 技能插件。
+支持 Windows 微信（wxauto4）和 Linux 微信（WeChat Selkies）的 DSH 插件。本项目源自 br1nosense 的开源插件，沿用 MIT 许可证。
 
-**核心功能**
+[Linux / Docker 安装](#docker-上的-linux-微信) · [English](README.en.md) · [上游项目](https://github.com/br1nosense/dsh-wxauto-plugin)
+
+**Windows 后端功能**
 1. **任务进度微信推送**：DSH 任务进行/完成后，向指定微信聊天窗口发送任务进度信息（文本或文件）。
 2. **微信消息监听**：监听指定聊天的微信消息，新消息写入 JSONL 日志供 agent 读取，并支持关键词自动回复。
 3. **微信⇄DSH 双向桥（反向操作 DSH）**：在微信里发命令或普通消息即可切换对话、新建对话、驱动 DSH 跑任务，
@@ -12,7 +14,7 @@
 
 ```powershell
 # 1. 克隆仓库
-git clone https://github.com/br1nosense/dsh-wxauto-plugin.git
+git clone https://github.com/lmezy/dsh-wxauto-plugin.git
 cd dsh-wxauto-plugin
 
 # 2. 安装 Python 依赖（wxauto4 免费版 + websocket-client：桥把 DSH 提问转发到微信需要它）
@@ -193,3 +195,44 @@ wxauto4 **免费版**没有 `AddListenChat`/`GetNextNewMessage`（Plus 版 `wxau
 
 wxauto 官方声明代码仅用于 UIAutomation 技术交流学习，禁止用于生产/营销/非法用途。
 频繁群发、营销、新号大量加好友等有封号风险。向非本人聊天窗口发送前请确认对象与频率。
+
+## Docker 上的 Linux 微信
+
+Linux 后端通过 WeChat Selkies 的 Pelorus API，将一个已打开的私聊与一个已有 DSH 会话双向接通。Linux 后端支持纯文字，Windows 后端默认选择 wxauto4。需要 Python 3.10+，用气泡颜色识别方向时需要 Pillow。建议使用独立微信账号和低权限 DSH 会话。
+
+1. 使用启用了 Pelorus 的 [WeChat Selkies](https://github.com/nickrunning/wechat-selkies) 镜像。在浏览器桌面里扫码登录小号，打开与主号的私聊，双方各发一条测试文字，把消息列表滚动到底，并保持窗口在前台。
+2. 在 DSH 容器中设置这些环境变量。HTTPS 证书需由系统信任，或通过 `DSH_WX_SELKIES_CA_FILE` 指向容器内的 CA PEM。账号密码使用 Selkies 网页桌面的 HTTP Basic 凭据。
+
+   | 环境变量 | 用途 |
+   | --- | --- |
+   | `DSH_WX_SELKIES_URL` | Selkies 的 HTTPS 桌面地址，含反向代理子路径时一并填写 |
+   | `DSH_WX_SELKIES_USER` | 桌面用户名，默认 `abc` |
+   | `DSH_WX_SELKIES_PASSWORD` | 桌面密码 |
+   | `DSH_WX_SELKIES_CONFIG` | DSH 容器内可读的适配配置 JSON 路径 |
+
+3. 复制 [Linux 配置示例](skills/dsh-wxauto/selkies.example.json) 到私人目录，先填写 `window`，例如 `{"window":{"title":"微信"}}`。运行下列命令读取实际微信界面的控件树，然后按下表填写选择器。选择器里的字段和值需与树中对应节点完全一致，未校准的示例值无法代表你的版本。控件树可能含有私聊内容。
+
+   ```sh
+   python3 -m pip install -r skills/dsh-wxauto/requirements-selkies.txt
+   python3 skills/dsh-wxauto/scripts/wx_selkies_bridge.py --inspect
+   python3 skills/dsh-wxauto/scripts/wx_selkies_bridge.py --check
+   ```
+
+   | 配置键 | 填写内容 |
+   | --- | --- |
+   | `window` | 桌面窗口的精确条件，如 `title` 或 `app_id` |
+   | `chat`、`sessionId` | 微信私聊标题和已有 DSH 会话的完整 ID |
+   | `title`、`messages`、`editor`、`send` | 分别匹配聊天标题、消息列表、输入框、发送按钮的唯一节点，每项可用 `role` 和 `name` 缩小范围 |
+   | `row`、`body` | 消息列表的直接子项，以及该条消息内部唯一的正文节点 |
+   | `incoming`、`outgoing` | 每条消息内部能区分对方和自己的控件条件，例如不同的头像节点名。分别用真实的双向消息确认 |
+   | `bodyField` | 正文所在字段，默认 `text`，也可填 `name` |
+   | `dshBase` | DSH RPC 地址，默认 `DSH_WEB_URL` 或 `http://127.0.0.1:3080` |
+   | `pollSeconds`、`taskTimeout` | 默认分别为 3 秒和 900 秒 |
+
+4. 将这个 bundle 安装到实际运行 DSH 的 profile，例如 `dsh plugin --profile web add /path/to/dsh-wxauto-plugin`。在 DSH 的 `settings.yaml` 中设置 `wxauto.backend: selkies` 和 `wxauto.enabled: true`，重启 DSH。也可以先在容器中手动运行同一条 Python 命令，去掉 `--check`，试通后再启用插件。两种启动方式选一种。
+
+首次启动以当时的可见消息为基线。后续会保存已识别来信及发送进度，状态默认存于 DSH 数据目录的 wxauto-selkies 子目录，运行在 Docker 时应将此目录持久化。可用 `DSH_WX_OUTBOX` 指定专用的可写状态目录，每组聊天配置独占一份。目录含私聊文本，请放在私有数据卷。聊天移出可见范围或发送结果不明确时，日志会标出断层或待核实记录，先确认微信端实际状态再手工重发。运行期间保持目标私聊在底部和前台。
+
+在 NAS 实测的微信 4.1.13 深色界面中，消息列表节点只给正文和每行的位置。可配置 `bubbleColors`（`{"incoming":[47,47,48],"outgoing":[53,210,141]}`）使用窗口截图校验气泡方向。开启此模式需安装 Pillow，`incoming`、`outgoing` 和 `body` 三个节点选择器改由气泡识别处理。主题、界面缩放或版本变化后重新执行 `--check`。多行回复逐行确认后发出。
+
+使用新版 DSH Typert RPC 时，将通过 DSH 登录流程取得的 Netscape cookie 文件以只读方式挂载，并设置 `DSH_WEB_COOKIE_FILE`。桥会在每次调用时读取该文件，方便原子替换续期。使用旧版 RPC 的环境可留空此变量。

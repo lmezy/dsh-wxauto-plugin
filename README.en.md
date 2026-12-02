@@ -88,3 +88,38 @@ frequency before sending to anyone other than yourself.
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+## Linux / Docker (Selkies)
+
+This MIT-licensed fork adds a Linux backend for one open text-only private chat
+and one existing DSH session. The Windows backend still defaults to wxauto4.
+See the [configuration and setup guide](README.md#docker-上的-linux-微信).
+
+Install Python 3.10+ and the optional screenshot dependency:
+
+```sh
+python3 -m pip install -r skills/dsh-wxauto/requirements-selkies.txt
+```
+
+Copy [the sample](skills/dsh-wxauto/selkies.example.json) to a private
+configuration directory. Set the exact chat title and DSH session ID. Set
+`DSH_WX_SELKIES_CONFIG` to that file, along with the HTTPS desktop URL and
+credentials in `DSH_WX_SELKIES_URL`, `DSH_WX_SELKIES_USER`
+(default `abc`), and `DSH_WX_SELKIES_PASSWORD`. For a private CA, mount
+the PEM and set `DSH_WX_SELKIES_CA_FILE`. For authenticated DSH Typert RPC,
+mount a valid Netscape cookie file and set `DSH_WEB_COOKIE_FILE`.
+
+Run `python3 skills/dsh-wxauto/scripts/wx_selkies_bridge.py --inspect` to
+calibrate the selectors and `--check` to verify the target DSH session and
+both chat directions. Keep the chat open at the bottom of the WeChat window.
+Install the folder into your DSH profile and set the following in `settings.yaml`:
+
+```yaml
+wxauto:
+  backend: selkies
+  enabled: true
+```
+
+Mount the DSH data directory persistently so the inbox checkpoint survives
+container recreation. `DSH_WX_OUTBOX` can instead point to a private, writable
+directory dedicated to this bridge. Run only one instance per WeChat desktop.
