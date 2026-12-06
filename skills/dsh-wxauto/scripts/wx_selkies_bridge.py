@@ -301,7 +301,9 @@ class WeChat:
         image = self.screenshot(view)
         self.verify_media_view(view, message_list)
         window = view["rect"]
-        bounds = message_list["bounds"]
+        bounds = message_list.get("bounds")
+        if not bounds:
+            raise BridgeError("WeChat message list has no screen bounds")
         left = bounds["x"] - window["x"]
         right = left + bounds["w"]
         top = bounds["y"] - window["y"]
@@ -313,7 +315,9 @@ class WeChat:
         for row in message_list["children"]:
             if not matches(row, self.settings["row"]) or not row.get("states", {}).get("showing"):
                 continue
-            box = row["bounds"]
+            box = row.get("bounds")
+            if not box:
+                continue
             row_top = box["y"] - window["y"]
             y0 = max(top, row_top)
             y1 = min(bottom, row_top + box["h"])
