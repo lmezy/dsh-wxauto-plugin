@@ -467,7 +467,7 @@ class WeChat:
         if not editor["states"].get("focused") or current != draft:
             raise BridgeError("Could not verify focus on the unchanged WeChat draft")
 
-        limit = attempt.get("limit", 6)
+        limit = attempt.get("limit", self.settings.get("typingDistinctLimit", 6))
         while draft != text:
             if time.monotonic() >= deadline:
                 return False
@@ -779,7 +779,7 @@ def receive_one(client, session, entry, state, checkpoint, outbox, timeout):
         if "requestId" not in entry:
             client.prompt(session, prompt)
             print("WeChat incoming message submitted to DSH.", flush=True)
-        return
+            return
     if entry.get("requestId") and not entry.get("submitted") and time.time() - entry["started"] < timeout:
         # Typert deduplicates requestId against the session log and the pending inbox.
         request = {"request_id": entry["requestId"]}
@@ -878,6 +878,9 @@ def run(settings, check=False, inspect=False):
     task_timeout = settings.get("taskTimeout", 900)
     if not (1 <= poll_interval <= 60 and 10 <= task_timeout <= 3600):
         raise BridgeError("Set pollSeconds to 1–60 and taskTimeout to 10–3600")
+    typing_limit = settings.get("typingDistinctLimit", 6)
+    if type(typing_limit) is not int or not 1 <= typing_limit <= 24:
+        raise BridgeError("Set typingDistinctLimit to an integer from 1 to 24")
     checkpoint = outbox / "inbox.state.json"
     state = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.exists() else None
     health_path = outbox / "health.state.json"

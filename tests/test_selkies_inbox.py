@@ -56,7 +56,6 @@ class InboxRecoveryTests(unittest.TestCase):
                                   [before[-1], ("incoming", "new")], checkpoint)
             self.assertEqual(len(state["pending"]), 1)
             client = DshWithLostAcknowledgment()
-            receive_one(client, "session", state["pending"][0], state, checkpoint, outbox, 900)
             with self.assertRaises(OSError):
                 receive_one(client, "session", state["pending"][0], state, checkpoint, outbox, 900)
             state = json.loads(checkpoint.read_text())

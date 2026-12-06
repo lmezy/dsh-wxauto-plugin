@@ -85,6 +85,17 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(desktop.rows[-1], ("outgoing", text))
         self.assertEqual(desktop.keys, [])
 
+    def test_configured_typing_limit_batches_more_characters(self):
+        desktop = Desktop()
+        desktop.settings["typingDistinctLimit"] = 24
+        text = "晚风吹过安静的街道。"
+
+        with patch.object(desktop, "tool", wraps=desktop.tool) as tool:
+            self.assertTrue(desktop.send_line(text))
+
+        tool.assert_called_once_with("type", text=text)
+        self.assertEqual(desktop.rows[-1], ("outgoing", text))
+
     def test_does_not_click_again_after_delivery_and_process_restart(self):
         text = "已经发过了"
         desktop = Desktop()

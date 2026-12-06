@@ -11,5 +11,6 @@
   "bubbleColors": {"incoming": [47, 47, 48], "outgoing": [53, 210, 141]},
   "nativeGif": false,
   "pollSeconds": 5,
+  "typingDistinctLimit": 6,
   "taskTimeout": 900
 }
