@@ -18,12 +18,15 @@ class Desktop(WeChat):
         self.rows = [("incoming", "test")]
         self.clicks = 0
         self.keys = []
+        self.settings = {}
+        self.send_button = {"bounds": {"x": 1, "y": 1, "w": 1, "h": 1},
+                            "states": {"showing": True, "enabled": True}}
 
     def focused_draft(self):
         return {}, {"states": {"focused": True}}, self.draft
 
     def snapshot(self):
-        return {}, {"text": self.draft}, {}, self.rows[:]
+        return {}, {"text": self.draft, "states": {"focused": True}}, self.send_button, self.rows[:]
 
     def tool(self, name, **arguments):
         if name == "type":
@@ -40,9 +43,14 @@ class Desktop(WeChat):
             if key == "BackSpace" and self.selected:
                 self.draft = ""
                 self.selected = False
+            if key in ("Return", "ctrl+Return"):
+                self.deliver()
 
     def click(self, rect, control):
         self.clicks += 1
+        self.deliver()
+
+    def deliver(self):
         self.rows.append(("outgoing", self.draft))
         self.draft = ""
 
@@ -84,6 +92,28 @@ class OutboxTests(unittest.TestCase):
         desktop.rows.append(("outgoing", text))
         self.assertTrue(desktop.send_line(text, attempt, lambda: None))
         self.assertEqual(desktop.clicks, 0)
+
+    def test_configured_send_key_works_when_send_button_has_no_bounds(self):
+        desktop = Desktop()
+        desktop.settings["sendKey"] = "Return"
+        desktop.send_button["bounds"] = None
+
+        self.assertTrue(desktop.send_line("这句应当送达"))
+        self.assertEqual(desktop.rows[-1], ("outgoing", "这句应当送达"))
+        self.assertEqual(desktop.keys, ["Return"])
+        self.assertEqual(desktop.clicks, 0)
+
+    def test_missing_bounds_without_send_key_keeps_the_draft_pending(self):
+        desktop = Desktop()
+        desktop.send_button["bounds"] = None
+        attempt = {}
+
+        with self.assertRaisesRegex(BridgeError, "no screen bounds"):
+            desktop.send_line("这句还没发", attempt, lambda: None)
+
+        self.assertEqual(attempt["stage"], "typing")
+        self.assertEqual(desktop.draft, "这句还没发")
+        self.assertEqual(desktop.keys, [])
 
     def test_outbox_resumes_in_progress_job_and_persists_line_boundary(self):
         with tempfile.TemporaryDirectory() as directory:

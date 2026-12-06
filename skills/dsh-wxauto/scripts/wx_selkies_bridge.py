@@ -553,12 +553,23 @@ class WeChat:
         rect, editor, button, rows = self.snapshot()
         if normalize_draft(editor["text"]) != text:
             raise BridgeError("WeChat draft changed before delivery")
+        send_key = None
+        if not button.get("bounds"):
+            send_key = self.settings.get("sendKey")
+            if send_key not in ("Return", "ctrl+Return"):
+                raise BridgeError("WeChat send button has no screen bounds or configured send key")
+            states = button.get("states", {})
+            if not (states.get("showing") and states.get("enabled") and editor["states"].get("focused")):
+                raise BridgeError("WeChat send button and focused editor are not ready")
         before = [delivery_key(direction, body) for direction, body in rows]
         if attempt.get("stage") == "clicking" and before != attempt["before"]:
             raise DeliveryNeedsReview("WeChat visible messages changed during send recovery")
         attempt.update(stage="clicking", before=before)
         save()
-        self.click(rect, button)
+        if send_key is None:
+            self.click(rect, button)
+        else:
+            self.tool("key", keys=send_key)
         delivered, _ = self.wait_for_delivery(text, before)
         if not delivered:
             raise BridgeError("WeChat send outcome is awaiting verification")
