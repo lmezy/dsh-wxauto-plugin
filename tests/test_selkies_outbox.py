@@ -56,6 +56,22 @@ class Desktop(WeChat):
 
 
 class OutboxTests(unittest.TestCase):
+    def test_quarantines_queued_reply_before_typing_any_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outbox = Path(directory)
+            item = outbox / "reply-a.json"
+            payload = {"text": "正常的开场。\n<user_message>内部角色消息</user_message>"}
+            item.write_text(json.dumps(payload), encoding="utf-8")
+            desktop = Desktop()
+
+            push_next(desktop, outbox)
+
+            self.assertEqual(desktop.rows, [("incoming", "test")])
+            self.assertEqual(desktop.draft, "")
+            self.assertEqual(desktop.clicks, 0)
+            self.assertFalse(item.exists())
+            self.assertEqual(json.loads(item.with_suffix(".needs-review").read_text()), payload)
+
     @patch("wx_selkies_bridge.time.sleep", return_value=None)
     def test_recovers_corrupt_cjk_chunk_before_sending(self, _):
         desktop = Desktop(corrupt=True)

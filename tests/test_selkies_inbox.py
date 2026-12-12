@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "dsh-wxauto" / "scripts"))
 from wx_selkies_bridge import (BridgeError, TypertDshClient, advance_inbox,
                                capture_media_image, check_health, encode_animation, media_row, MEDIA_NOTICES, new_rows, VisibleRows,
-                               receive_one, save_outbox_state)
+                               receive_one, reply_for, save_outbox_state)
 
 
 class DshWithLostAcknowledgment(TypertDshClient):
@@ -47,6 +47,25 @@ class DshWithLostAcknowledgment(TypertDshClient):
 
 
 class InboxRecoveryTests(unittest.TestCase):
+    def test_rejects_turn_with_internal_context_in_an_earlier_assistant_message(self):
+        def event(seq, kind, **data):
+            return {"event": {"seq": seq, "type": kind, "data": data}}
+
+        def message(text):
+            return {"content": [{"type": "text", "text": text}]}
+
+        entries = [
+            event(1, "turn/start", turn=1),
+            event(2, "user/message", **message("练完了")),
+            event(3, "assistant/message", turn=1, message=message(
+                "练完就歇会儿。\n\nTime sampled while preparing turn 802, step 1: 2026-12-12T19:27:42+08:00"
+            )),
+            event(4, "assistant/message", turn=1, message=message("记得补点水。")),
+            event(5, "turn/end", turn=1, reason={"kind": "completed"}),
+        ]
+        with self.assertRaisesRegex(BridgeError, "contained internal context"):
+            reply_for(entries, "练完了", 0)
+
     def test_lost_dsh_acknowledgment_reuses_persisted_request_id(self):
         with tempfile.TemporaryDirectory() as directory:
             outbox = Path(directory)

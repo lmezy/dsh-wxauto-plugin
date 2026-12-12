@@ -674,6 +674,15 @@ def events(client, session):
     return sorted(history.get("events", []), key=lambda entry: entry["event"]["seq"])
 
 
+INTERNAL_CONTEXT = re.compile(
+    r"</?(?:user_message|assistant_message|runtime-memory-file)\b"
+    r"|MNEMON RUNTIME MEMORY SNAPSHOT"
+    r"|^\s*Time sampled while preparing turn \d+, step \d+:"
+    r"|^\s*Elapsed since the preceding model-visible message:",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def reply_for(entries, prompt, since):
     """Accept only the completed turn containing this bridge's unique prompt."""
     turn = None
@@ -703,6 +712,8 @@ def reply_for(entries, prompt, since):
         elif seen and kind == "turn/end" and data.get("turn") == turn:
             if (data.get("reason") or {}).get("kind") != "completed":
                 raise BridgeError("DSH did not complete the WeChat turn")
+            if any(INTERNAL_CONTEXT.search(text) for text in reply):
+                raise BridgeError("DSH assistant output contained internal context")
             return True, reply[-1].strip() if reply else ""
     return False, ""
 
@@ -724,7 +735,10 @@ def push_next(wx, directory):
         state_path = item.with_suffix(".state.json")
         try:
             payload = json.loads(item.read_text(encoding="utf-8"))
-            lines = [line.strip() for line in payload["text"].splitlines() if line.strip()]
+            text = payload["text"]
+            if INTERNAL_CONTEXT.search(text):
+                raise DeliveryNeedsReview("Queued WeChat message contained internal context")
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
             state = (json.loads(state_path.read_text(encoding="utf-8"))
                      if state_path.exists() else {"next": 0})
             index = state["next"]
