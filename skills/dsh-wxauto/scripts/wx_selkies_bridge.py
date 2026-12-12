@@ -74,6 +74,9 @@ def normalize_draft(text):
     return unicodedata.normalize("NFC", text).replace("\u00a0", " ")
 
 
+HTML_BREAK_LINE = re.compile(r"(?:<br\s*/?>\s*)+", re.IGNORECASE)
+
+
 def delivery_key(direction, text):
     return hashlib.sha256(
         json.dumps([direction, normalize_draft(text)], ensure_ascii=False).encode()
@@ -535,6 +538,10 @@ class WeChat:
             attempt = {}
         if "text" in attempt and attempt["text"] != text:
             raise DeliveryNeedsReview("WeChat outbox text changed during an active send")
+        if HTML_BREAK_LINE.fullmatch(text):
+            if attempt.get("stage"):
+                raise DeliveryNeedsReview("HTML line break already had a WeChat send attempt")
+            return True
         attempt["text"] = text
         if attempt.get("stage") == "clicking":
             delivered, unchanged = self.wait_for_delivery(text, attempt["before"])

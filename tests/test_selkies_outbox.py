@@ -72,6 +72,24 @@ class OutboxTests(unittest.TestCase):
             self.assertFalse(item.exists())
             self.assertEqual(json.loads(item.with_suffix(".needs-review").read_text()), payload)
 
+    def test_skips_standalone_html_breaks_without_changing_outbox_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outbox = Path(directory)
+            item = outbox / "reply-a.json"
+            item.write_text(json.dumps({"text": "第一句\n<br>\n第二句\n<BR /> <br/>"}),
+                            encoding="utf-8")
+            desktop = Desktop()
+            state = item.with_suffix(".state.json")
+
+            for index in (1, 2, 3):
+                push_next(desktop, outbox)
+                self.assertEqual(json.loads(state.read_text()), {"next": index})
+            push_next(desktop, outbox)
+
+            self.assertEqual(desktop.rows[1:], [("outgoing", "第一句"), ("outgoing", "第二句")])
+            self.assertEqual(desktop.clicks, 2)
+            self.assertFalse(item.exists())
+
     @patch("wx_selkies_bridge.time.sleep", return_value=None)
     def test_recovers_corrupt_cjk_chunk_before_sending(self, _):
         desktop = Desktop(corrupt=True)
